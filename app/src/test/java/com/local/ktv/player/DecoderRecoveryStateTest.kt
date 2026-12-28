@@ -116,4 +116,8 @@ class DecoderRecoveryStateTest {
         assertTrue(next.ignoreMatroskaCues)
         assertNull(next.recover(failure, DecoderFailureTrack.VIDEO, failedSoftware = true))
     }
+    @Test fun nativeDecoderErrorsAreNotRetriedAsNetworkFailures() {
+        for (code in 4001..4005) assertTrue(DecoderRecoveryState.isDecoderFailure(code))
+        for (code in listOf(2000, 2001, 2008, 5001)) assertFalse(DecoderRecoveryState.isDecoderFailure(code))
+    }
 }

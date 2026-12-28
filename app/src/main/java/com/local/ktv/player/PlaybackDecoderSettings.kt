@@ -2,8 +2,12 @@ package com.local.ktv.player
 
 import android.content.Context
 
-/** Decoder selection is automatic; legacy saved choices no longer affect playback. */
 object PlaybackDecoderSettings {
-    @Suppress("UNUSED_PARAMETER")
-    fun load(context: Context): PlaybackDecoderMode = PlaybackDecoderMode.AUTO
+    private const val PREFERENCES = "playback_decoder"
+    private const val KEY = "engine"
+    fun load(context: Context): PlaybackDecoderMode =
+        PlaybackDecoderMode.fromStored(context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE).getString(KEY, null))
+    fun save(context: Context, mode: PlaybackDecoderMode) {
+        context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE).edit().putString(KEY, mode.name).apply()
+    }
 }

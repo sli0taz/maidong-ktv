@@ -35,7 +35,59 @@ class SongLibrary {
         cloudSongs.add(saved)
         cloudCatalog.save(config, cloudSongs)
     }
-    @JvmField val muse = IgebaCatalog()
+    @Synchronized fun forgetOpenList(config: OpenListConfig, path: String) {
+        cloudCatalog.remove(config, path)
+        cloudSongs.removeAll { it.openListServer == config.server && it.openListPath == path }
+    }
+
+    /**
+     * 当前曲库。i歌霸目录与 YC 全量索引共用同一契约，
+     * 切换曲库 = 换一个实现（92 处 muse.xxx() 调用零改动）。
+     */
+    @JvmField @Volatile var muse: SongCatalog = IgebaCatalog()
+
+    /** 曲库来源：i歌霸 / YC */
+    @Volatile var catalogSource: String = CATALOG_SOURCE_IGEBA
+        private set
+
+    /** 应用上下文（供曲库实现构造用） */
+    @Volatile var appContext: android.content.Context? = null
+
+    /** YC 索引下载进度回调（0..100） */
+    @Volatile var onCatalogProgress: ((Int) -> Unit)? = null
+
+    fun createCatalog(source: String): SongCatalog {
+        val context = appContext
+        return if (source == CATALOG_SOURCE_YC && context != null) {
+            YcIndexCatalog(context).also { catalog ->
+                catalog.onProgress = { value -> onCatalogProgress?.invoke(value) }
+            }
+        } else {
+            IgebaCatalog()
+        }
+    }
+
+    /** 仅在新曲库打开成功后提交切换，启动时则先恢复已保存的选择。 */
+    fun activateCatalog(source: String, catalog: SongCatalog): SongCatalog {
+        val previous = muse
+        muse = catalog
+        catalogSource = if (catalog is YcIndexCatalog) source else CATALOG_SOURCE_IGEBA
+        appContext?.getSharedPreferences(PREF_SOURCE, android.content.Context.MODE_PRIVATE)?.edit()
+            ?.putString(KEY_SOURCE, catalogSource)?.apply()
+        return previous
+    }
+
+    fun selectCatalogSource(source: String) {
+        activateCatalog(source, createCatalog(source)).close()
+    }
+    /** 启动时恢复上次选择的曲库来源 */
+    fun restoreCatalogSource(context: android.content.Context) {
+        appContext = context.applicationContext
+        val saved = context.applicationContext
+            .getSharedPreferences(PREF_SOURCE, android.content.Context.MODE_PRIVATE)
+            .getString(KEY_SOURCE, CATALOG_SOURCE_IGEBA) ?: CATALOG_SOURCE_IGEBA
+        if (saved == CATALOG_SOURCE_YC) selectCatalogSource(CATALOG_SOURCE_YC)
+    }
 
     fun ensureDirs() {
         rootDir.mkdirs()
@@ -105,30 +157,70 @@ class SongLibrary {
 
     @Synchronized fun allSongs(): List<Song> = (localSongs + cloudSongs + remoteSongs).distinctBy { KtvStore.stableId(it) }
 
+    internal fun localCatalogNumbers(): Set<String> =
+        allSongs().asSequence().filter { it.hasLocalFile() || it.isOpenList() }
+            .mapNotNull { it.sourceSongNumber?.takeIf(String::isNotBlank) }.toSet()
+
+    internal fun attachLocalPaths(songs: List<Song>): List<Song> {
+        if (songs.isEmpty()) return songs
+        val snapshot = synchronized(this) { (localSongs + cloudSongs).distinctBy { KtvStore.stableId(it) } }
+        return attachPaths(songs, snapshot)
+    }
+
+    companion object {
+        /** 曲库来源标识 */
+        const val CATALOG_SOURCE_IGEBA = "igeba"
+        const val CATALOG_SOURCE_YC = "yc"
+
+        private const val PREF_SOURCE = "ktv_catalog_source"
+        private const val KEY_SOURCE = "catalog_source"
+
+        internal fun attachPaths(songs: List<Song>, sources: List<Song>): List<Song> {
+            if (songs.isEmpty() || sources.isEmpty()) return songs
+            val byNumber = sources.filter { !it.sourceSongNumber.isNullOrBlank() }
+                .groupBy { it.sourceSongNumber!! }
+            songs.forEach { song ->
+                // YC 曲库编号与 i歌霸编号是两个命名空间，数字可能撞号，禁止跨库挂本地文件
+                if (song.id?.startsWith("${YcCatalogIds.PREFIX}:") == true) return@forEach
+                val copies = byNumber[song.sourceSongNumber] ?: return@forEach
+                val localCopy = copies.firstOrNull { it.hasLocalFile() }
+                val openListCopy = copies.firstOrNull { it.isOpenList() }
+                if (localCopy != null) {
+                    song.path = localCopy.path
+                }
+                if (openListCopy != null) {
+                    song.openListServer = openListCopy.openListServer
+                    song.openListPath = openListCopy.openListPath
+                }
+            }
+            return songs
+        }
+    }
+
     internal fun search(query: String, offset: Int, limit: Int, language: String? = null,
-                        singerOnly: Boolean = false): SongSearch.Page {
+                        singerOnly: Boolean = false, localFirst: Boolean = false): SongSearch.Page {
         val snapshot = synchronized(this) { (localSongs + cloudSongs).distinctBy { KtvStore.stableId(it) } }
         val available = muse.isAvailable()
-        // 已按目录编号识别的文件由目录结果返回，避免重复；保留其本地播放路径。
+        // 已按目录编号识别的文件由目录结果返回，避免重复；保留其本地/网盘播放路径。
         val imported = snapshot.filter {
             (!available || it.sourceSongNumber.isNullOrBlank()) &&
                 SongSearch.matches(it, query, language, singerOnly)
         }
         val count = if (!available) 0 else if (singerOnly) muse.searchSongsBySingerKeywordCount(query)
             else muse.searchSongCount(query, language)
-        val localByNumber = snapshot.filter { !it.sourceSongNumber.isNullOrBlank() }
-            .groupBy { it.sourceSongNumber }.mapValues { (_, copies) ->
-                copies.firstOrNull { it.hasLocalFile() } ?: copies.first()
+        if (localFirst) {
+            val numbers = snapshot.asSequence().filter { it.hasLocalFile() || it.isOpenList() }
+                .mapNotNull { it.sourceSongNumber?.takeIf(String::isNotBlank) }.toSet()
+            val localCatalog = if (!available || numbers.isEmpty()) emptyList() else
+                attachLocalPaths(muse.phoneSearchSongs(query, singerOnly, 0, numbers.size, numbers, true))
+            return SongSearch.localFirstPage(imported, localCatalog, count - localCatalog.size, offset, limit,
+                { it.hasLocalFile() || it.isOpenList() }) { from, size ->
+                attachLocalPaths(muse.phoneSearchSongs(query, singerOnly, from, size, numbers, false))
             }
+        }
         return SongSearch.page(imported, count, offset, limit) { from, size ->
-            val songs = if (singerOnly) muse.searchSongsBySingerKeyword(query, from, size)
-                else muse.searchSongs(query, from, size, language)
-            songs.forEach { song -> localByNumber[song.sourceSongNumber]?.let {
-                song.path = it.path
-                song.openListServer = it.openListServer
-                song.openListPath = it.openListPath
-            } }
-            songs
+            attachLocalPaths(if (singerOnly) muse.searchSongsBySingerKeyword(query, from, size)
+                else muse.searchSongs(query, from, size, language))
         }
     }
 

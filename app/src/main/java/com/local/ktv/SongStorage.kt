@@ -33,7 +33,12 @@ internal object SongStorage {
                   autoDelete: Boolean = true) {
         automaticCleanup = autoDelete
         includeUsb = showUsbSongs
-        selected = Choice(usb, tree, (reserveGb.coerceIn(0.5, 64.0) * 1_073_741_824.0).toLong())
+        val requested = if (reserveGb.isFinite()) reserveGb.coerceIn(0.0, 64.0) else 1.0
+        val preferred = Choice(usb, tree, (requested * 1_073_741_824.0).toLong())
+        selected = preferred
+        val effective = choice()
+        val available = runCatching { capacity(effective).available.coerceAtLeast(0) }.getOrNull()
+        if (available != null) selected = preferred.copy(reserveBytes = minOf(preferred.reserveBytes, available))
     }
     /** 本地默认；U盘设置只表示偏好，拔出后实际保存位置回退本地。 */
     fun choice(): Choice {
@@ -83,7 +88,8 @@ internal object SongStorage {
             android.os.Environment.isExternalStorageRemovable(primary) &&
                 !android.os.Environment.isExternalStorageEmulated(primary)
         }.getOrDefault(false)
-        val internalPrimary = primary.takeUnless { removablePrimary }
+        val appPrimary = AppPaths.root.parentFile?.canonicalFile
+        val internalPrimary = if (appPrimary == primary && removablePrimary) null else appPrimary ?: primary
         val roots = linkedSetOf<File>()
         fun add(candidate: File) {
             runCatching {
@@ -93,7 +99,7 @@ internal object SongStorage {
                 if (folder.isDirectory && folder.canRead() && folder.listFiles() != null) roots += folder
             }
         }
-        if (removablePrimary && android.os.Environment.getExternalStorageState() in
+        if (internalPrimary == null && removablePrimary && android.os.Environment.getExternalStorageState() in
             setOf(android.os.Environment.MEDIA_MOUNTED, android.os.Environment.MEDIA_MOUNTED_READ_ONLY)) {
             primary?.let(::add)
         }
@@ -174,7 +180,7 @@ internal object SongStorage {
             if (writable) check(usbCacheFolder(root).canWrite()) { "U盘歌曲目录不可写，请重新选择U盘存储" }
             return
         }
-        check(uri.scheme == "content" && DocumentsContract.isTreeUri(uri)) { "请选择U盘中的歌曲文件夹" }
+        check(uri.scheme == "content" && androidx.core.provider.DocumentsContractCompat.isTreeUri(uri)) { "请选择U盘中的歌曲文件夹" }
         check(UsbDocumentPolicy.acceptsFolder(uri.authority, DocumentsContract.getTreeDocumentId(uri))) {
             "请选择U盘文件夹，不能选择本机存储"
         }
@@ -227,7 +233,7 @@ internal object SongStorage {
                 validateUsbTree(tree, false)
                 // 厂家/插件提供器没有 /storage/卷标 映射，通过实际写入句柄检查容量。
                 if (tree.authority != EXTERNAL_PROVIDER) return documentCapacity(choice)
-                check(choice.tree.isNotBlank() && DocumentsContract.isTreeUri(tree)) { "U盘目录无效" }
+                check(choice.tree.isNotBlank() && androidx.core.provider.DocumentsContractCompat.isTreeUri(tree)) { "U盘目录无效" }
                 val volume = DocumentsContract.getTreeDocumentId(tree).substringBefore(':')
                 check(volume.isNotBlank() && volume.lowercase() !in setOf("primary", "home", "downloads") &&
                     '/' !in volume && '\\' !in volume) { "U盘卷标无效" }
@@ -399,8 +405,8 @@ internal object SongStorage {
         fun position(offset: Long) { channel.position(offset) }
         fun reset() { channel.truncate(0); channel.position(0) }
         fun size(): Long = channel.size()
-        fun write(bytes: ByteArray) {
-            val buffer = ByteBuffer.wrap(bytes)
+        fun write(bytes: ByteArray, offset: Int = 0, count: Int = bytes.size - offset) {
+            val buffer = ByteBuffer.wrap(bytes, offset, count)
             while (buffer.hasRemaining()) check(channel.write(buffer) > 0) { "歌曲文件写入中断" }
         }
         fun sync() { channel.force(true) }

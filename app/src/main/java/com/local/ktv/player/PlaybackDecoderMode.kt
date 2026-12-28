@@ -4,10 +4,9 @@ import androidx.media3.common.PlaybackException
 
 /** The automatic path uses platform decoders first and FFmpeg where needed. */
 enum class PlaybackDecoderMode(val title: String) {
-    AUTO("自动（系统优先，兼容解码兜底）"),
-    SYSTEM("系统解码"),
-    SOFTWARE("兼容解码（FFmpeg 优先）");
-
+    AUTO("自动（ExoPlayer 优先）"),
+    SYSTEM("ExoPlayer"),
+    SOFTWARE("FFmpeg");
     companion object {
         fun fromStored(value: String?): PlaybackDecoderMode =
             entries.firstOrNull { it.name == value } ?: AUTO
@@ -46,7 +45,7 @@ data class DecoderRecoveryState(
         }
     }
     companion object {
-        fun isDecoderFailure(errorCode: Int): Boolean = errorCode in DECODER_ERRORS
+fun isDecoderFailure(errorCode: Int): Boolean = errorCode in 4001..4005 || errorCode in DECODER_ERRORS
 
         private val DECODER_ERRORS = setOf(
             PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,

@@ -44,7 +44,12 @@ class LocalRemoteServer(private val context: Context) {
 
     @Synchronized
     fun start(address: String?, callback: Callback): Boolean {
-        if (running && address == boundAddress) return true
+        if (running && server?.isClosed == false && isPrivateIpv4(address)) {
+            this.callback = callback
+            boundAddress = address
+            lastError = null
+            return true
+        }
         stop()
         this.callback = callback
         if (!isPrivateIpv4(address)) {
@@ -55,7 +60,10 @@ class LocalRemoteServer(private val context: Context) {
         var candidate: ServerSocket? = null
         for (port in 8765..8775) {
             try {
-                candidate = ServerSocket(port, 32)
+                candidate = ServerSocket().apply {
+                    reuseAddress = true
+                    bind(java.net.InetSocketAddress(port), 32)
+                }
                 boundPort = port
                 break
             } catch (_: Exception) {
@@ -65,20 +73,25 @@ class LocalRemoteServer(private val context: Context) {
             lastError = "端口 8765–8775 均被占用"
             return false
         }
-        server = candidate
+        val listener = candidate
+        server = listener
         boundAddress = address
         lastError = null
         running = true
         pool.execute {
             try {
-                while (running) {
-                    val socket = server?.accept() ?: break
+                while (running && server === listener) {
+                    val socket = listener.accept()
                     pool.execute { handle(socket) }
                 }
             } catch (e: Exception) {
-                if (running) lastError = e.message ?: "本地服务异常"
+                synchronized(this@LocalRemoteServer) {
+                    if (running && server === listener) lastError = e.message ?: "本地服务异常"
+                }
             } finally {
-                running = false
+                synchronized(this@LocalRemoteServer) {
+                    if (server === listener) running = false
+                }
             }
         }
         return true
@@ -144,9 +157,12 @@ class LocalRemoteServer(private val context: Context) {
                 val body = String(bodyBytes, 0, offset, Charsets.UTF_8)
                 val response = when {
                     path == "/" || path == "/mobile" || path == "/mobile/" -> asset("mobile/index.html", "text/html; charset=utf-8")
+                    path == "/openlist" || path == "/openlist/" -> asset("mobile/openlist.html", "text/html; charset=utf-8")
                     path == "/mobile/app.css" -> asset("mobile/app.css", "text/css; charset=utf-8")
                     path == "/mobile/logo.css" -> asset("mobile/logo.css", "text/css; charset=utf-8")
+                    path == "/mobile/openlist.css" -> asset("mobile/openlist.css", "text/css; charset=utf-8")
                     path == "/mobile/app.js" -> asset("mobile/app.js", "application/javascript; charset=utf-8")
+                    path == "/mobile/openlist.js" -> asset("mobile/openlist.js", "application/javascript; charset=utf-8")
                     path == "/res/drawable-nodpi/ktv_logo.png" -> logoAsset()
                     path.startsWith("/api/v1/") -> callback?.handle(method, path, query, body)
                         ?: ApiResponse(503, error("NOT_READY", "服务尚未准备完成"))
@@ -164,6 +180,8 @@ class LocalRemoteServer(private val context: Context) {
         ApiResponse(404, error("ASSET_NOT_FOUND", "页面资源缺失"))
     }
 
+    // The drawable is a packaged PNG; openRawResource returns its original encoded bytes.
+    @android.annotation.SuppressLint("ResourceType")
     private fun logoAsset(): ApiResponse = try {
         val bytes = context.resources.openRawResource(R.drawable.ktv_logo).use { it.readBytes() }
         ApiResponse(200, contentType = "image/png", bytes = bytes)
@@ -225,6 +243,7 @@ class LocalRemoteServer(private val context: Context) {
 
     companion object {
         fun isPrivateIpv4(value: String?): Boolean = runCatching {
+            if (value.isNullOrBlank()) return@runCatching false
             val address = InetAddress.getByName(value)
             address is Inet4Address && isPrivateAddress(address)
         }.getOrDefault(false)

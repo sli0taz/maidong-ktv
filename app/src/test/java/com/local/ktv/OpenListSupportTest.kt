@@ -10,6 +10,45 @@ import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicInteger
 
 class OpenListSupportTest {
+    @Test fun mobileSetupPairingExpiresAndOnlyAllowsOneSave() {
+        var now = 0L
+        val session = OpenListMobileSession { now }
+        assertFalse(session.startSave(""))
+        val pairing = session.open()
+        assertFalse(session.allows("0$pairing"))
+        assertTrue(session.allows(pairing))
+        assertTrue(session.startSave(pairing))
+        assertFalse(session.startSave(pairing))
+        session.releaseSave(pairing)
+        assertTrue(session.startSave(pairing))
+        var saves = 0
+        assertTrue(session.finishSave(pairing) { saves++ })
+        assertFalse(session.finishSave(pairing) { saves++ })
+        assertEquals(1, saves)
+
+        val expiring = session.open()
+        assertTrue(session.startSave(expiring))
+        now += 300_000_000_000L
+        assertFalse(session.finishSave(expiring) { saves++ })
+        assertEquals(1, saves)
+        val current = session.open()
+        session.revoke(expiring)
+        assertTrue(session.allows(current))
+        session.revoke(current)
+        assertFalse(session.allows(current))
+    }
+
+    @Test fun mobileSetupOnlyReusesCredentialsForTheSavedServer() {
+        val old = OpenListConfig("https://nas.example", "old-token", "/old", "old-password")
+        val same = old.withMobileSettings(old.server, "/new", null, null)
+        assertEquals(old.copy(root = "/new"), same)
+        val moved = old.withMobileSettings("https://new.example", "/new", null, null)
+        assertEquals("", moved.token)
+        assertEquals("", moved.password)
+        val entered = old.withMobileSettings("https://new.example", "/new", "new-token", "new-password")
+        assertEquals("new-token", entered.token)
+        assertEquals("new-password", entered.password)
+    }
     @Test fun pathsKeepChineseNamesAndRespectRootBoundary() {
         assertEquals("/KTV/周杰伦 - 晴天 #1.MKV", OpenListPaths.child("/KTV/", "周杰伦 - 晴天 #1.MKV"))
         assertTrue(OpenListPaths.media("晴天.MKV"))
@@ -152,6 +191,142 @@ class OpenListSupportTest {
             assertTrue(OpenListCatalog(file).cached(config.copy(server = "https://b.example")).isEmpty())
             assertTrue(SongSearch.matches(restored, "歌"))
             assertTrue(SongSearch.matches(restored, "歌手", singerOnly = true))
+        } finally { file.delete() }
+    }
+
+    @Test fun attachPathsEnrichesCatalogSongsWithOpenListAndLocalPaths() {
+        val localFile = java.io.File.createTempFile("maidong-local-", ".mp4").apply {
+            val bytes = ByteArray(64)
+            "ftyp".toByteArray(Charsets.US_ASCII).copyInto(bytes, 4)
+            writeBytes(bytes)
+        }
+        try {
+            val catalogNas = Song().apply { id = "igeba:song:1001"; sourceSongNumber = "1001"; title = "红尘情歌"; remote = true }
+            val catalogLocal = Song().apply { id = "igeba:song:1002"; sourceSongNumber = "1002"; title = "晴天"; remote = true }
+            val catalogOnline = Song().apply { id = "igeba:song:1003"; sourceSongNumber = "1003"; title = "在线歌"; remote = true }
+            val sources = listOf(
+                Song().apply {
+                    id = OpenListPaths.songId("http://nas:5244", "/KTV/红尘情歌.mp4")
+                    sourceSongNumber = "1001"
+                    openListServer = "http://nas:5244"
+                    openListPath = "/KTV/红尘情歌.mp4"
+                },
+                Song().apply {
+                    id = "local:1002"
+                    sourceSongNumber = "1002"
+                    path = localFile.absolutePath
+                }
+            )
+            val result = SongLibrary.attachPaths(listOf(catalogNas, catalogLocal, catalogOnline), sources)
+            assertEquals(3, result.size)
+            assertTrue(catalogNas.isOpenList())
+            assertEquals("http://nas:5244", catalogNas.openListServer)
+            assertEquals("/KTV/红尘情歌.mp4", catalogNas.openListPath)
+            assertTrue(catalogLocal.hasLocalFile())
+            assertEquals(localFile.absolutePath, catalogLocal.path)
+            assertFalse(catalogOnline.isOpenList())
+            assertFalse(catalogOnline.hasLocalFile())
+            assertTrue(IgebaCatalogBootstrapper.CATALOG_UPDATE_SUPPORTED)
+        } finally { localFile.delete() }
+    }
+
+    @Test fun remoteDeleteUsesExactDirectoryAndNameAndAcceptsNullData() {
+        val removed = AtomicInteger()
+        val target = "/KTV/国语/歌手-歌曲 #1.mp4"
+        val server = LocalServer { request ->
+            assertEquals("POST", request.method)
+            assertEquals("test-token", request.headers["authorization"])
+            val body = JSONObject(request.body)
+            when (request.path) {
+                "/api/fs/get" -> {
+                    assertEquals(target, body.getString("path"))
+                    assertEquals("目录密码", body.getString("password"))
+                    Response(body = """{"code":200,"data":{"is_dir":false}}""")
+                }
+                "/api/fs/remove" -> {
+                    assertEquals("/KTV/国语", body.getString("dir"))
+                    assertEquals(1, body.getJSONArray("names").length())
+                    assertEquals("歌手-歌曲 #1.mp4", body.getJSONArray("names").getString(0))
+                    removed.incrementAndGet()
+                    Response(body = """{"code":200,"data":null}""")
+                }
+                else -> error("意外请求")
+            }
+        }
+        try {
+            OpenListClient(OpenListConfig(server.url, "test-token", "/KTV", "目录密码")).remove(target)
+            assertEquals(1, removed.get())
+        } finally { server.close() }
+    }
+
+    @Test fun remoteDeleteRejectsRootTraversalOutsidePathsAndDirectories() {
+        val requests = AtomicInteger()
+        val server = LocalServer { request ->
+            requests.incrementAndGet()
+            assertEquals("/api/fs/get", request.path)
+            Response(body = """{"code":200,"data":{"is_dir":true}}""")
+        }
+        try {
+            val client = OpenListClient(OpenListConfig(server.url, root = "/KTV"))
+            listOf("/KTV", "/KTV-other/歌.mp4", "/KTV/../歌.mp4", "/KTV//歌.mp4", "/KTV/说明.txt").forEach {
+                assertThrows(IllegalArgumentException::class.java) { client.remove(it) }
+            }
+            assertEquals(0, requests.get())
+            assertThrows(IllegalStateException::class.java) { client.remove("/KTV/目录.mp4") }
+            assertEquals(1, requests.get())
+        } finally { server.close() }
+    }
+
+    @Test fun remoteDeleteFailureDoesNotErasePersistentIndex() {
+        val file = java.io.File.createTempFile("openlist-delete", ".json")
+        var fail = true
+        val server = LocalServer { request ->
+            if (request.path == "/api/fs/get") Response(body = """{"code":200,"data":{"is_dir":false}}""")
+            else if (fail) Response(body = """{"code":403,"message":"private-token","data":null}""")
+            else Response(status = 500)
+        }
+        try {
+            val config = OpenListConfig(server.url, "test-token", "/KTV")
+            val entry = song("/KTV/歌.mp4").apply { openListServer = server.url }
+            val catalog = OpenListCatalog(file)
+            catalog.save(config, listOf(entry))
+            repeat(2) {
+                val error = assertThrows(IllegalStateException::class.java) {
+                    OpenListClient(config).remove(entry.openListPath!!)
+                    catalog.remove(config, entry.openListPath!!)
+                }
+                assertFalse(error.message.orEmpty().contains("private-token"))
+                assertEquals(entry.openListPath, OpenListCatalog(file).cached(config).single().openListPath)
+                fail = false
+            }
+        } finally { server.close(); file.delete() }
+    }
+
+    @Test fun deletedRemoteIndexStaysRemovedAfterRestartAndKeepsOtherCopies() {
+        val file = java.io.File.createTempFile("openlist-delete", ".json")
+        try {
+            val config = OpenListConfig("https://a.example", root = "/KTV")
+            val first = song("/KTV/one/歌.mp4")
+            val second = song("/KTV/two/歌.mp4")
+            val catalog = OpenListCatalog(file)
+            catalog.save(config, listOf(first, second))
+            catalog.remove(config, first.openListPath!!)
+            assertEquals(second.openListPath, OpenListCatalog(file).cached(config).single().openListPath)
+            catalog.remove(config, first.openListPath!!)
+            assertEquals(1, catalog.cached(config).size)
+        } finally { file.delete() }
+    }
+
+    @Test fun oldDeleteDoesNotOverwriteNewServerIndex() {
+        val file = java.io.File.createTempFile("openlist-switch", ".json")
+        try {
+            val old = OpenListConfig("https://a.example", root = "/KTV")
+            val current = OpenListConfig("https://b.example", root = "/other")
+            val entry = song("/other/歌.mp4").apply { openListServer = current.server }
+            val catalog = OpenListCatalog(file)
+            catalog.save(current, listOf(entry))
+            catalog.remove(old, "/KTV/歌.mp4")
+            assertEquals(entry.openListPath, catalog.cached(current).single().openListPath)
         } finally { file.delete() }
     }
 
